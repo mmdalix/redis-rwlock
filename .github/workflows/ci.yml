@@ -31,6 +31,12 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
+      # The npm 10 bundled with Node 22 has an arborist peer-resolution bug
+      # ("Cannot read properties of null (reading 'edgesOut')") that crashes on this
+      # dependency graph. Upgrade to a fixed npm first — same as the Release workflow.
+      - name: Use latest npm
+        run: npm install -g npm@latest
+
       # The test harness spawns its own throwaway redis-server per file,
       # so we just need the binary on PATH (Redis 7+, for the FUNCTION path).
       - name: Install Redis
