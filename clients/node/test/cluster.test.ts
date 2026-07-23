@@ -33,7 +33,9 @@ function allResourceKeys(resource: string): string[] {
   return [
     `${p}:readers`,
     `${p}:writer`,
-    `${p}:queue`,
+    `${p}:rqueue`,
+    `${p}:wqueue`,
+    `${p}:deadlines`,
     `${p}:seq`,
     `${p}:fence`,
     `${p}:req:01J9ZsampleID`,

@@ -1,0 +1,14 @@
+{
+  "name": "trylock-timeout",
+  "steps": [
+    { "op": "acquire", "as": "w1", "resource": "tl", "mode": "write", "leaseMs": 30000, "waitMs": 1000, "expect": "granted" },
+    { "op": "acquire", "resource": "tl", "mode": "read", "leaseMs": 30000, "waitMs": 0, "expect": "timeout" },
+    { "op": "acquire", "resource": "tl", "mode": "write", "leaseMs": 30000, "waitMs": 0, "expect": "timeout" },
+    { "op": "release", "handle": "w1" },
+    { "op": "acquire", "as": "r1", "resource": "tl", "mode": "read", "leaseMs": 30000, "waitMs": 0, "expect": "granted" },
+    { "op": "acquire", "as": "r2", "resource": "tl", "mode": "read", "leaseMs": 30000, "waitMs": 0, "expect": "granted" },
+    { "op": "expectFencingGt", "handle": "r2", "than": "r1" },
+    { "op": "release", "handle": "r1" },
+    { "op": "release", "handle": "r2" }
+  ]
+}

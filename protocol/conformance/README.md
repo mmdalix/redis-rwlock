@@ -38,5 +38,9 @@ Each file is one scenario:
 Supported ops: `acquire`, `release`, `expectFencingGt`.
 `expect` on `acquire` is one of `granted` | `timeout`.
 
+`waitMs: 0` is meaningful — it is the try-lock fast path (protocol 2's `TIMEOUT`
+return when not grantable) — so runners MUST distinguish an explicit 0 from an
+absent field (absent = the client's default wait).
+
 A runner loads every `scenarios/*.json`, executes the steps in order against a
 fresh resource namespace, and asserts each `expect`.

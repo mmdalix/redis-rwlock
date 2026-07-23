@@ -25,9 +25,10 @@ type scenarioStep struct {
 	Than     string `json:"than"`
 	Resource string `json:"resource"`
 	Mode     string `json:"mode"`
-	LeaseMs  int    `json:"leaseMs"`
-	WaitMs   int    `json:"waitMs"`
-	Expect   string `json:"expect"`
+	// Pointers so an explicit 0 (try-lock) is distinguishable from "absent".
+	LeaseMs *int   `json:"leaseMs"`
+	WaitMs  *int   `json:"waitMs"`
+	Expect  string `json:"expect"`
 }
 
 type scenario struct {
@@ -75,11 +76,11 @@ func runScenario(t *testing.T, addr string, sc scenario) {
 		case "acquire":
 			opts := []rwlock.AcquireOption{rwlock.Owner(fmt.Sprintf("c%d", ns))}
 			ns++
-			if step.LeaseMs > 0 {
-				opts = append(opts, rwlock.Lease(time.Duration(step.LeaseMs)*time.Millisecond))
+			if step.LeaseMs != nil {
+				opts = append(opts, rwlock.Lease(time.Duration(*step.LeaseMs)*time.Millisecond))
 			}
-			if step.WaitMs > 0 {
-				opts = append(opts, rwlock.Wait(time.Duration(step.WaitMs)*time.Millisecond))
+			if step.WaitMs != nil {
+				opts = append(opts, rwlock.Wait(time.Duration(*step.WaitMs)*time.Millisecond))
 			}
 			var h *rwlock.Handle
 			var err error

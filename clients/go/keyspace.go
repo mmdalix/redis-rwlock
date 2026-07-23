@@ -7,7 +7,12 @@ import (
 	"time"
 )
 
-var resourceRe = regexp.MustCompile(`^rwlock:\{(.+)\}:`)
+// Matches ONLY the writer key — the one key whose expiry means holder capacity was
+// freed. req:/notify: keys expire routinely (~a minute after every contended acquire);
+// reacting to those would schedule a pointless expire_and_grant per acquisition in
+// every subscribed client process. (Expired readers fire no event — ZSET members have
+// no per-member TTL — and are recovered by the self-wake path.)
+var resourceRe = regexp.MustCompile(`^rwlock:\{(.+)\}:writer$`)
 
 func resourceFromKey(key string) (string, bool) {
 	m := resourceRe.FindStringSubmatch(key)
