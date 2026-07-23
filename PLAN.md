@@ -13,8 +13,13 @@ shared conformance harness — and grow it milestone by milestone.
 > (separate `readers` ZSET + a TTL'd `writer` key) rather than a denormalized cache —
 > eliminating the `queued_writers`-drift and orphan bug classes by construction,
 > giving crashed writers native key-TTL recovery, and removing per-holder metadata.
-> This was edited in place (nothing published), so it remains `PROTOCOL_VERSION 1`;
-> SPEC.md and Appendix A describe it exactly. See `COMPATIBILITY.md`. We deliberately
+>
+> **`PROTOCOL_VERSION 2` (v0.3.0).** A post-release correctness & performance review
+> restructured the queue: mode-split `rqueue`/`wqueue` + a `deadlines` index (pruning
+> is O(expired), never O(queue)); an every-mutating-script-ends-with-a-grant-pass
+> invariant (no stranded-but-eligible waiters); `TIMEOUT` try-lock fast path; ARGV
+> validation before any write. SPEC.md and Appendix A describe it exactly; migration
+> notes in `COMPATIBILITY.md`. We deliberately
 do **not** scaffold the full polyglot tree, the `sync-lua`/`check-sync` tooling, or
 the CI interop matrix until a second language actually exists (milestone M7); until
 then they are empty cost.
@@ -25,7 +30,7 @@ then they are empty cost.
 SPEC.md                              # source of truth (the spec)
 PLAN.md                              # this file
 protocol/
-  VERSION                            # PROTOCOL_VERSION = 1
+  VERSION                            # PROTOCOL_VERSION = 2
   lua/                               # the ONLY hand-edited Lua
     lib.lua                          # shared helpers + grant_from_queue
     acquire.lua release.lua extend.lua cancel_wait.lua expire_and_grant.lua

@@ -25,8 +25,12 @@ import (
 )
 
 const (
-	epsilon  = 50 * time.Millisecond // wake just past a boundary
-	floorMs  = 50 * time.Millisecond // never block for less (avoids a 0 = infinite BLPOP / tight loops)
+	epsilon = 50 * time.Millisecond // wake just past a boundary
+	floorMs = 50 * time.Millisecond // never block for less (avoids a 0 = infinite BLPOP / tight loops)
+	// Staleness cap: a boundary learned at enqueue goes stale when other waiters are
+	// granted after us (their new leases aren't pushed to us), so never sleep
+	// unbounded on one — re-derive it at least this often (SPEC §8.2).
+	maxBlock = 5 * time.Second
 )
 
 // defaultOwnerID is the auto "who holds it" identity (sanitized of token separators).
@@ -168,6 +172,10 @@ func (l *RwLock) acquire(ctx context.Context, mode Mode, resource string, opts [
 		l.armHandle(h, o)
 		return h, nil
 	}
+	// TIMEOUT: try-lock fast path (wait 0, not grantable) — nothing was enqueued.
+	if toStr(arr[0]) == "TIMEOUT" {
+		return nil, ErrWaitTimeout
+	}
 	// QUEUED: [ , request_id, notify_key, wait_deadline_ms, next_wake_ms]
 	notifyKey := toStr(arr[2])
 	waitDeadline := toInt64(arr[3])
@@ -199,8 +207,8 @@ func (l *RwLock) waitForGrant(ctx context.Context, resource, prefix, reqID, noti
 			return l.finishTimeout(ctx, resource, prefix, reqID, notifyKey)
 		}
 
-		// Block until the soonest boundary or our deadline; if a boundary already
-		// passed, wake almost immediately (floor) to run maintenance.
+		// Block until the soonest boundary, our deadline, or the staleness cap; if a
+		// boundary already passed, wake almost immediately (floor) to run maintenance.
 		block := time.Duration(remaining) * time.Millisecond
 		if nextWake > 0 {
 			b := time.Duration(nextWake-l.serverNowMs())*time.Millisecond + epsilon
@@ -210,6 +218,9 @@ func (l *RwLock) waitForGrant(ctx context.Context, resource, prefix, reqID, noti
 			if b < block {
 				block = b
 			}
+		}
+		if block > maxBlock {
+			block = maxBlock
 		}
 		if block < floorMs {
 			block = floorMs
@@ -325,13 +336,22 @@ func (l *RwLock) Close() error {
 }
 
 // newBlockingClient returns a dedicated client for blocking BLPOP waits so they never
-// starve the user's pool (SPEC §15). Falls back to the shared client for non-*redis.Client.
+// starve the user's pool (SPEC §15) — for standalone, Cluster, and Ring clients alike.
+// An unrecognized UniversalClient implementation falls back to the shared client.
 func newBlockingClient(c redis.UniversalClient, size int) redis.UniversalClient {
-	if rc, ok := c.(*redis.Client); ok {
-		opt := rc.Options()
-		clone := *opt
+	switch rc := c.(type) {
+	case *redis.Client:
+		clone := *rc.Options()
 		clone.PoolSize = size
 		return redis.NewClient(&clone)
+	case *redis.ClusterClient:
+		clone := *rc.Options()
+		clone.PoolSize = size
+		return redis.NewClusterClient(&clone)
+	case *redis.Ring:
+		clone := *rc.Options()
+		clone.PoolSize = size
+		return redis.NewRing(&clone)
 	}
 	return c
 }

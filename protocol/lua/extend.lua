@@ -11,7 +11,11 @@
 local prefix = KEYS[1]
 local k = keys_for(prefix)
 local token = ARGV[1]
-local lease_ms = clamp(tonumber(ARGV[2]) or 0, 1, MAX_LEASE_MS)
+local lease_ms = tonumber(ARGV[2])
+if lease_ms == nil then
+  return redis.error_reply('rwlock: lease_ms must be a number')
+end
+lease_ms = clamp(lease_ms, 1, MAX_LEASE_MS)
 
 local now = now_ms()
 

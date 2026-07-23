@@ -11,7 +11,7 @@ import { type Delivery, type DeliveryClient, FunctionDelivery, ScriptDelivery } 
 import { IncompatibleServerLogicError, UnsupportedError } from "./errors.js";
 
 export const MODULE_KEY = "rwlock:__module__";
-export const IMPL_VERSION = "0.0.0";
+export const IMPL_VERSION = "0.3.0";
 /** SHA of the canonical FUNCTION library — same protocol bytes ⇒ same behavior. */
 export const MODULE_SHA = createHash("sha1").update(FUNCTIONS).digest("hex");
 

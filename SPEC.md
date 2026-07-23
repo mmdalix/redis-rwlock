@@ -1,7 +1,7 @@
 # Distributed Read/Write Lock over Redis — Implementation Specification
 
 **Status:** Ready for implementation
-**Version:** Spec v1.0 · targets wire/protocol `PROTOCOL_VERSION = 1`
+**Version:** Spec v2.0 · targets wire/protocol `PROTOCOL_VERSION = 2`
 **Audience:** Engineers (or coding agents) building the library in Node.js, Python, Go, Java, etc.
 **Deliverable being specified:** a *client library*, published to npm / PyPI / Go modules / Maven, that talks to a Redis the **user already runs**. No server, daemon, or sidecar that we operate. It must work the moment a user installs it and points it at their Redis.
 
@@ -140,12 +140,21 @@ Let `r` = the user-supplied resource name (e.g. `order:123`). The keys are:
 ```
 rwlock:{r}:readers        ZSET    member = reader token, score = expire_at_ms   (live readers)
 rwlock:{r}:writer         HASH    { token, expire_at_ms }  (the single writer; PEXPIRE'd to lease)
-rwlock:{r}:queue          ZSET    member = request_id,   score = seq            (FIFO; O(log N) cancel)
+rwlock:{r}:rqueue         ZSET    member = request_id, score = seq              (queued READ requests)
+rwlock:{r}:wqueue         ZSET    member = request_id, score = seq              (queued WRITE requests)
+rwlock:{r}:deadlines      ZSET    member = request_id, score = wait_deadline_ms (every queued request)
 rwlock:{r}:req:{id}       HASH    one per waiting request (see 4.5)             (+ TTL)
 rwlock:{r}:notify:{id}    LIST    waiter's private BLPOP mailbox                (+ TTL)
 rwlock:{r}:seq            STRING  INCR -> monotonic queue order
 rwlock:{r}:fence          STRING  INCR -> monotonic fencing token
 ```
+
+The queue is **indexed for the questions the scripts ask**: FIFO order is the seq
+order merged across `rqueue`/`wqueue` (the head is the lower head seq of the two);
+`queued_writers` is `ZCARD wqueue` after pruning; and pruning timed-out waiters walks
+the `deadlines` index — cost **O(expired)**, never O(queue length). Every path that
+enqueues writes the mode queue entry and the `deadlines` entry inside the same atomic
+script, so the index cannot drift from the queue.
 
 Plus one global key, written once when the script module is installed:
 
@@ -160,7 +169,11 @@ There is **no denormalized state cache and no per-holder metadata**. Lock state 
 - **mode** = `write` if `rwlock:{r}:writer` exists (and is live); else `read` if `ZCARD readers > 0`; else `none`.
 - **reader_count** = `ZCARD rwlock:{r}:readers` (after evicting expired readers).
 - **writer present** = `EXISTS rwlock:{r}:writer` (after clearing an expired writer).
-- **queued_writers** = derived by the prune step (Appendix A) from the live `req` hashes in the queue — **never** an incremental counter. (An incremental counter cannot be maintained when a queued waiter crashes and its `req` hash TTL-expires, leaving an orphan queue entry; deriving it from truth is the only drift-free option.)
+- **queued_writers** = `ZCARD rwlock:{r}:wqueue` after the prune step (Appendix A) —
+  **never** an incremental counter. Timed-out entries are pruned via the `deadlines`
+  index; an entry whose `req` hash has vanished out-of-band (external deletion or
+  eviction) is additionally dropped **lazily** the moment it surfaces as a queue head
+  (`queue_head`, Appendix A), so a phantom entry can delay but never wedge a grant.
 
 ### 4.2 `rwlock:{r}:readers` — sorted set (live readers)
 
@@ -175,9 +188,19 @@ expire_at_ms = absolute server-time lease expiry
 
 The key is `PEXPIRE`'d to the lease, so a crashed writer's key **self-expires natively** (reclaiming the lock without any library action and firing a `__keyevent@<db>__:expired` event used by the optional recovery subscriber, Section 10.3). Liveness is nonetheless re-checked against `expire_at_ms` so behavior never depends on Redis's sampled-expiry timing. A writer holds iff the key exists and `expire_at_ms > now`.
 
-### 4.4 `rwlock:{r}:queue` — sorted set (FIFO wait queue)
+### 4.4 `rwlock:{r}:rqueue` / `rwlock:{r}:wqueue` / `rwlock:{r}:deadlines` — the wait queue
 
-`member = request_id`, `score = seq` (from `INCR rwlock:{r}:seq`). FIFO order = ascending score. A ZSET (not a list) makes cancellation a direct `ZREM` in O(log N).
+`member = request_id`, `score = seq` (from `INCR rwlock:{r}:seq`), split by mode: read
+requests in `rqueue`, write requests in `wqueue`. FIFO order = ascending seq merged
+across both. The split is what makes grant decisions cheap: `queued_writers` is a
+`ZCARD`, "readers ahead of the first queued writer" is a seq comparison, and
+`read_preferring`'s writer-skipping walk touches only readers. ZSETs (not lists) make
+cancellation a direct `ZREM` in O(log N).
+
+`deadlines` holds every queued request with `score = wait_deadline_ms`: pruning
+timed-out waiters is `ZRANGEBYSCORE deadlines 0 now` — work proportional to what
+actually expired — and its head is the soonest wait deadline **anywhere** in the
+queue (used by `next_wake`). A granted request is removed from all three at grant.
 
 ### 4.5 `rwlock:{r}:req:{id}` — hash (one per waiting request)
 
@@ -224,7 +247,17 @@ expire_and_grant   maintenance: evict expired holders/requests, then grant eligi
 inspect            read-only debug snapshot (no-writes; Section 18)
 ```
 
-The mutating scripts begin with **sweep** (evict expired readers via `ZREMRANGEBYSCORE readers 0 now`; clear an expired `writer`) and **prune** (drop timed-out/orphaned queue entries and derive `queued_writers` from the survivors). State is recomputed from truth, never cached, so correctness is self-healing on every operation.
+The mutating scripts begin with **sweep** (evict expired readers via `ZREMRANGEBYSCORE readers 0 now`; clear an expired `writer`) and **prune** (drop timed-out queue entries, driven by the `deadlines` index — O(expired), not O(queue)). State is recomputed from truth, never cached, so correctness is self-healing on every operation.
+
+> **Invariant (normative): every mutating script ends with a grant pass.** Any state
+> change that can free capacity (a release, an expiry sweep, a cancellation, a prune)
+> or add an eligible waiter (an acquire) is followed — in the same atomic script — by
+> the hand-off decision. `acquire` runs it after an immediate grant *and* after
+> enqueueing; `release` runs it even on `NOT_HELD` (its sweep may have freed
+> capacity); `cancel_wait` runs it on every path (removing a queued writer can
+> unblock readers behind it wherever it sat). This is what makes "capacity free +
+> eligible waiter parked" an unrepresentable end state — a class of lost-wakeup bug
+> is excluded by construction rather than by case analysis.
 
 ### 6.1 `grant_from_queue(r, now)` — the heart of the system
 
@@ -303,9 +336,17 @@ Returns one of:
 ```
 ["GRANTED", token, fencing, lease_until_ms, mode]
 ["QUEUED",  request_id, notify_key, wait_deadline_ms, next_wake_ms]
+["TIMEOUT"]
 ```
 
-`next_wake_ms` is the soonest absolute time at which something actionable could happen for this waiter — the soonest of any holder's lease expiry and the head queued request's `wait_deadline_ms` (or `-1` if neither). The client blocks until then to self-wake (Section 8/10); this is what lets a waiter reclaim a *crashed queued holder or head request* rather than blocking for its full `wait_ms`. A read may be granted immediately when no writer holds and (policy is read_preferring; or write_preferring and no writer queued; or fifo and the queue is empty). A write may be granted immediately when there are no holders and the queue is empty.
+`next_wake_ms` is the soonest absolute time at which something actionable could happen for this waiter — the soonest of any holder's lease expiry and the soonest queued `wait_deadline_ms` anywhere in the queue (or `-1` if neither). The client blocks until then to self-wake (Section 8/10); this is what lets a waiter reclaim a *crashed queued holder or queued request* rather than blocking for its full `wait_ms`. A read may be granted immediately when no writer holds and (policy is read_preferring; or write_preferring and no writer queued; or fifo and the queue is empty). A write may be granted immediately when there are no holders and the queue is empty.
+
+`["TIMEOUT"]` is the **try-lock fast path**: not grantable and `wait_ms == 0` (after
+clamping). Nothing is enqueued, so the caller reports `WaitTimeout` immediately with
+no mailbox, no cancel round-trip, and no keys created. Malformed arguments (unknown
+`mode`/`fairness`, non-numeric limits, blank `request_id`) are rejected with an error
+reply **before any write** — a non-conforming client cannot enqueue an ungrantable
+request that would wedge the queue head, and cannot abort a script mid-write.
 
 ### 7.2 `release`
 
@@ -383,6 +424,9 @@ if res.status == "GRANTED":
     return Handle{ r, mode, token: res.token, fencing: res.fencing,
                    lease_until_ms: res.lease_until_ms }
 
+if res.status == "TIMEOUT":          # try-lock (wait_ms == 0): nothing was enqueued
+    return Timeout()
+
 # QUEUED -> block on the private mailbox, no polling
 notify_key       = res.notify_key
 wait_deadline_ms = res.wait_deadline_ms
@@ -392,7 +436,15 @@ return wait_for_grant(r, request_id, notify_key, wait_deadline_ms, next_wake_ms)
 
 ### 8.2 `wait_for_grant` — block until handed the lock
 
-The waiter blocks on `BLPOP`. It only ever "wakes early" at `next_wake_ms` — the soonest crashed-holder lease boundary **or** the head queued request's deadline (so a crashed *queued* head, not just a crashed holder, is reclaimed). Between boundaries it is fully blocked. This is **not polling** — it is a single bounded check tied to a concrete deadline, and it disappears entirely when keyspace events are enabled. The server-time offset is derived once from a `TIME` sample at init; `epsilon`/`floor`/`clamp` are client-local, non-interop tuning constants.
+The waiter blocks on `BLPOP`. It only ever "wakes early" at `next_wake_ms` — the soonest crashed-holder lease boundary **or** the soonest queued deadline (so a crashed *queued* waiter, not just a crashed holder, is reclaimed) — or at the staleness cap. Between wakes it is fully blocked. This is **not polling** — it is a bounded check tied to a concrete deadline, and it all but disappears when keyspace events are enabled. The server-time offset is derived once from a `TIME` sample at init; `epsilon`/`floor`/`max_block_slice` are client-local, non-interop tuning constants.
+
+**Boundary staleness (normative rationale for the cap):** a boundary learned at
+enqueue reflects the holders and deadlines *at that moment*. If another waiter is
+granted after us, its new lease is not pushed to us — our boundary is stale, and a
+holder that crashes inside the stale window would otherwise go unnoticed until our
+own deadline (a spurious timeout). Capping every block at `max_block_slice_ms`
+(recommended ~5000) bounds that window: worst case, a reclaim is noticed one slice
+late. This is a bounded, infrequent re-derivation, not a poll.
 
 ```
 wait_for_grant(r, request_id, notify_key, wait_deadline_ms, next_wake_ms):
@@ -401,17 +453,20 @@ wait_for_grant(r, request_id, notify_key, wait_deadline_ms, next_wake_ms):
       if remaining_ms <= 0:
           return finish_timeout(r, request_id, notify_key)
 
-      # block until the next interesting event (a lease boundary or the head's deadline)
-      # or our own wait deadline, whichever is sooner
+      # intended wake target: the next interesting event (a lease boundary or a queued
+      # deadline), our own wait deadline, or the staleness cap — whichever is soonest
       boundary_ms = (next_wake_ms > 0) ? (next_wake_ms - server_now_estimate() + epsilon) : remaining_ms
-      blpop_ms    = clamp(min(remaining_ms, boundary_ms), floor_ms, remaining_ms)
+      target_ms   = clamp(min(remaining_ms, boundary_ms, max_block_slice_ms), floor_ms, remaining_ms)
+      target_at   = server_now_estimate() + target_ms
 
-      payload = BLPOP(notify_key, blpop_ms / 1000)     # dedicated blocking connection (Section 15)
+      payload = BLPOP(notify_key, target_ms / 1000)    # dedicated blocking connection (Section 15)
       if payload != nil:
           return Handle.from(payload)                  # GRANTED, immediate
 
-      # woke without a grant -> a holder/head may have crashed; run maintenance once,
-      # refresh the boundary from its return, then re-block
+      # woke without a grant. Run maintenance ONLY if the intended target was reached
+      # (a holder/queued head may have crashed there); an early wake — e.g. a client
+      # that slices its blocks to poll a local cancel signal — just re-blocks.
+      if server_now_estimate() < target_at: continue
       [_, _, next_wake_ms] = CALL expire_and_grant(r)  # may push a grant into our mailbox
       # loop; we will receive any grant via the next BLPOP
 ```
@@ -475,7 +530,7 @@ To support the same `owner_id` re-acquiring, maintain a per-owner refcount and h
 
 2. **Per-waiter self-wake (always, zero dependencies).** A waiter knows the current holder's lease deadline (returned by `acquire` and refreshed by `expire_and_grant`). It blocks until that boundary; if no grant arrived, the holder likely crashed, so it runs `expire_and_grant` once and re-blocks. Bounded, concrete, not a poll (Section 8.2). This makes crash recovery work even on Redis where keyspace events are disabled.
 
-3. **Keyspace-expiry events (optional, opt-in, auto-detected).** The `writer` key is `PEXPIRE`'d to its lease, so a **crashed writer's key self-expires natively** — Redis reclaims it without any library action, and (if `notify-keyspace-events` includes expired, `Ex`/`Kx`) fires a `__keyevent@<db>__:expired` event. If enabled, the library MAY run an in-process subscriber on `__keyevent@*__:expired` (per node in Cluster) that, on any `rwlock:{r}:*` key expiry, calls `expire_and_grant` for that resource — promptly granting a waiter without a self-wake round-trip. (Readers live in a ZSET with no per-member TTL, so a crashed *reader* fires no event and is recovered by a waiting writer's self-wake; this is acceptable since a stale reader only reduces the count.) Caveats: expired events fire when Redis actually deletes the key (sampled active-expiry or on access), **not** exactly at TTL zero, so timing is approximate; in Cluster each node emits only for its own keyspace. We **never** call `CONFIG SET`; if events are off we silently use layer 2.
+3. **Keyspace-expiry events (optional, opt-in, auto-detected).** The `writer` key is `PEXPIRE`'d to its lease, so a **crashed writer's key self-expires natively** — Redis reclaims it without any library action, and (if `notify-keyspace-events` includes expired, `Ex`/`Kx`) fires a `__keyevent@<db>__:expired` event. If enabled, the library MAY run an in-process subscriber on `__keyevent@*__:expired` (per node in Cluster) that, on a **`rwlock:{r}:writer`** key expiry — the only key whose expiry means holder capacity was freed; reacting to routine `req:`/`notify:` TTL expiries would schedule a pointless maintenance call per acquisition — calls `expire_and_grant` for that resource, promptly granting a waiter without a self-wake round-trip. (Readers live in a ZSET with no per-member TTL, so a crashed *reader* fires no event and is recovered by a waiting writer's self-wake; this is acceptable since a stale reader only reduces the count.) Caveats: expired events fire when Redis actually deletes the key (sampled active-expiry or on access), **not** exactly at TTL zero, so timing is approximate; in Cluster each node emits only for its own keyspace. We **never** call `CONFIG SET`; if events are off we silently use layer 2.
 
 > An always-on "expiry dispatcher" with a global deadline index is deliberately **out of scope**: it would require leader election or sharded ownership to operate, it concentrates writes on a single global key (a hot slot that breaks the otherwise clean per-resource horizontal scaling), and — most importantly — it is infrastructure the user would have to run. A library must not require it. (Teams that want one can build it on top of `expire_and_grant`; we do not ship or require it.)
 
@@ -489,7 +544,7 @@ A `fairness` setting, enforced entirely inside the scripts. It is persisted on e
 - **`fifo`.** Strict queue order; contiguous readers at the head are still batched. Strongest fairness; slightly lower read throughput under mixed load.
 - **`read_preferring`.** Readers proceed whenever no writer holds; maximizes read throughput but writers can starve. Only for read-heavy workloads with rare, non-urgent writes.
 
-`max_reader_batch` (default 1000) caps how many readers a single grant may wake, bounding script runtime under extreme read fan-in. Remaining readers are granted on subsequent transitions.
+`max_reader_batch` (default 1000, protocol clamp 10000) caps how many readers a single grant may wake, bounding script runtime under extreme read fan-in — every grant runs inside one atomic script, and Redis is single-threaded, so the clamp is a real bound, not advisory. Remaining readers are granted on subsequent transitions.
 
 ---
 
@@ -623,7 +678,7 @@ If a deployment is connection-constrained but watches many locks, an optional al
 
 Once published you cannot recall a release, and **mixed client versions will contend on the same locks in the same Redis** (one service upgrades before another). So:
 
-- The Lua/Functions module embeds `PROTOCOL_VERSION` (a **single integer**, currently **1**) and writes `rwlock:__module__ = { protocol_version, impl_version, sha, loaded_at_ms }` when installed. `loaded_at_ms` is Redis server time (§5); `impl_version` is informational and never used in compatibility decisions.
+- The Lua/Functions module embeds `PROTOCOL_VERSION` (a **single integer**, currently **2**) and writes `rwlock:__module__ = { protocol_version, impl_version, sha, loaded_at_ms }` when installed. `loaded_at_ms` is Redis server time (§5); `impl_version` is informational and never used in compatibility decisions.
 - **Compatibility is exact-integer equality** on `protocol_version`. On connect the client reads `rwlock:__module__`; if it exists and its `protocol_version` differs from the client's, the client raises `IncompatibleServerLogic` rather than silently contending under foreign semantics. (A config flag may allow coexistence only when explicitly opted into.) There is no major/minor split — every protocol change bumps the integer and is mutually incompatible by construction.
 - **Any change to the wire protocol, key schema, script return contracts, or grant semantics bumps `PROTOCOL_VERSION`.** Clients with the same `PROTOCOL_VERSION` are guaranteed identical semantics and are safe to contend; different versions must not share a resource namespace.
 - **Install algorithm (normative).** On connect: (1) attempt `FUNCTION LOAD REPLACE <library>` (idempotent; on failure fall back to `SCRIPT LOAD`/`EVALSHA` — Section 17); (2) read `rwlock:__module__`; if absent, `HSET` it. `FUNCTION LOAD REPLACE` and the marker write are each individually idempotent and safe under concurrent installers (all write identical values). If a crash leaves the module loaded but the marker absent, the next client simply writes the marker. The client must never assume the marker's presence implies its *own* version is loaded — it always (re)loads its library, then checks the marker for an incompatible peer.
@@ -699,7 +754,22 @@ transport               = "blpop"                 # alt: "sharded_pubsub" (Redis
 keyspace_events         = "auto"                   # use if enabled; never CONFIG SET
 ```
 
-All limits are enforced **server-side, in the Lua** (the brain clamps `lease_ms`, `wait_ms`, and `max_reader_batch` to the protocol limits), so a misbehaving or non-conforming client cannot impose an out-of-range lease that other clients must honor. Clients SHOULD also clamp locally for fast feedback, but the brain's clamp is authoritative. `notify_key_ttl_ms` and `request_key_ttl_grace_ms` are transmitted per call (Section 7), not read from server-side config.
+All limits are enforced **server-side, in the Lua** (the brain clamps `lease_ms`, `wait_ms`, and `max_reader_batch` to the protocol limits — `MAX_LEASE_MS = 300000`, `MAX_WAIT_MS = 60000`, `MAX_READER_BATCH = 10000`), so a misbehaving or non-conforming client cannot impose an out-of-range lease that other clients must honor, and non-numeric or unknown-enum arguments are **rejected before any write** (Section 7.1). Clients SHOULD also clamp locally for fast feedback, but the brain's clamp is authoritative. `notify_key_ttl_ms` and `request_key_ttl_grace_ms` are transmitted per call (Section 7), not read from server-side config. `max_block_slice_ms` (~5000) is a client-local wait-loop constant (Section 8.2), not part of the wire contract.
+
+### 19.1 Operational requirements (document these prominently)
+
+- **Eviction policy.** The lock's keyspace MUST NOT be subject to eviction: run the
+  Redis holding rwlock keys with `maxmemory-policy noeviction` (or give the locks a
+  dedicated logical DB / instance). Under `allkeys-*` eviction Redis may evict the
+  `writer` key or `readers` ZSET (→ double grants), the `fence` counter (→ fencing
+  monotonicity silently resets — the correctness backstop breaks), or the `seq`
+  counter (→ queue-jumping). This caveat is inherent to every Redis-based lock; state
+  it, don't bury it.
+- **Key persistence.** `fence` and `seq` are deliberately persistent — `fence` MUST
+  survive as long as fencing decisions reference it. A workload that locks many
+  *ephemeral* resource names (e.g. per-request IDs) therefore accretes two small keys
+  per name; prefer stable resource names, or plan an application-level cleanup for
+  namespaces you know are retired.
 
 ---
 
@@ -794,7 +864,7 @@ Implement the **reference language first** (recommend Node.js or Python for fast
 
 ## Appendix A: full script pseudocode
 
-> Pseudocode, not drop-in Lua, but precise about ordering and effects. `now = redis.TIME()` at the top of each mutating script. `KEYS[1]` is the prefix `rwlock:{r}`; all keys are derived from it. State is **derived from truth** (`readers`/`writer`/`queue`), never cached.
+> Pseudocode, not drop-in Lua, but precise about ordering and effects. `now = redis.TIME()` at the top of each mutating script. `KEYS[1]` is the prefix `rwlock:{r}`; all keys are derived from it. State is **derived from truth** (`readers`/`writer`/`rqueue`/`wqueue`/`deadlines`), never cached — and every mutating script ends with a grant pass (the §6 invariant).
 
 ### A.1 Shared helpers
 
@@ -806,21 +876,31 @@ sweep(r, now):
 writer_held(r)   -> EXISTS writer                         # call after sweep
 reader_count(r)  -> ZCARD readers                         # call after sweep
 
-# Drop timed-out and orphaned queue entries ANYWHERE in the queue, and RETURN the
-# number of live queued writers — derived from the surviving req hashes, never an
-# incremental counter (which drifts permanently on a crashed queued writer).
-prune_queue(r, now) -> queued_writers:
-    writers = 0
-    for id in ZRANGE queue 0 -1:
-        wd = req[id].wait_deadline_ms ; gt = req[id].granted_token
-        if wd is nil:                 ZREM queue id                 # orphan: req hash gone
-        elif wd <= now and gt == "":  ZREM queue id ; DEL req[id]   # timed out, not granted
-        elif req[id].mode == "write": writers += 1
-    return writers
+# Remove every trace of a queued request (both mode queues + the deadline index).
+drop_request(id):
+    ZREM rqueue id ; ZREM wqueue id ; ZREM deadlines id
 
-# Soonest absolute time something actionable could happen for a waiter.
+# Drop timed-out-but-ungranted requests, driven by the deadlines index — O(expired),
+# never O(queue). (Granted requests leave the index at grant time.)
+prune_queue(r, now):
+    for id in ZRANGEBYSCORE deadlines 0 now:
+        if req[id].granted_token in {nil, ""}:           # timed out / orphan
+            drop_request(id) ; DEL req[id]
+        else:                                            # granted; deadline is moot
+            ZREM deadlines id
+
+# Head (id, seq) of one mode queue, dropping orphans on sight: an entry whose req
+# hash vanished out-of-band can never be granted and must not wedge the queue.
+queue_head(q) -> (id, seq) | nil:
+    loop:
+        (id, seq) = ZRANGE q 0 0 WITHSCORES ; if none: return nil
+        if EXISTS req[id]: return (id, seq)
+        drop_request(id)
+
+# Soonest absolute time something actionable could happen for a waiter. The deadlines
+# head is the soonest wait deadline ANYWHERE in the queue, not just the queue head.
 next_wake(r, now) -> ms:
-    best = min over { soonest readers score, writer.expire_at_ms, head req.wait_deadline_ms }
+    best = min over { soonest readers score, writer.expire_at_ms, head of deadlines }
     return best or -1
 
 push_grant(req_id, token, fencing, expire_at, mode, now):
@@ -835,46 +915,58 @@ grant_writer(req_id, now):
     expire_at = now + req[req_id].lease_ms
     HSET writer {token, expire_at_ms: expire_at} ; PEXPIRE writer req[req_id].lease_ms
     HSET req[req_id].granted_token = token
-    push_grant(req_id, token, fencing, expire_at, "write", now) ; ZREM queue req_id
+    push_grant(req_id, token, fencing, expire_at, "write", now) ; drop_request(req_id)
 
 grant_reader(id, now):
     fencing = INCR fence ; token = new_token(req[id].owner_id, id, fencing)
     expire_at = now + req[id].lease_ms
     ZADD readers expire_at token
     HSET req[id].granted_token = token
-    push_grant(id, token, fencing, expire_at, "read", now) ; ZREM queue id
+    push_grant(id, token, fencing, expire_at, "read", now) ; drop_request(id)
 
+# Readers ahead of the first queued writer (all of rqueue if none), bounded by the
+# current head reader's max_reader_batch. Cost ∝ grants made, not queue length.
 grant_contiguous_readers(r, now) -> count:          # write_preferring / fifo
+    (_, wseq) = queue_head(wqueue)                  # nil -> no writer queued
     count = 0
-    while head h exists and req[h].mode == "read" and count < req[h].max_reader_batch:
-        grant_reader(h, now) ; count += 1
+    loop:
+        (id, seq) = queue_head(rqueue) ; if nil: break
+        if wseq and seq > wseq: break
+        if count >= req[id].max_reader_batch: break
+        grant_reader(id, now) ; count += 1
     return count
 
-grant_readers_anywhere(r, now) -> count:            # read_preferring (skips queued writers)
-    count = 0
-    for id in ZRANGE queue 0 -1:
-        if req[id].mode == "read" and count < req[id].max_reader_batch:
-            grant_reader(id, now) ; count += 1
+grant_readers_anywhere(r, now) -> count:            # read_preferring
+    count = 0                                       # writers sit in wqueue: "skipping"
+    loop:                                           # them costs nothing
+        id = queue_head(rqueue) ; if nil: break
+        if count >= req[id].max_reader_batch: break
+        grant_reader(id, now) ; count += 1
     return count
 ```
 
-### A.2 `grant_from_queue`
+### A.2 `grant_pass` / `grant_from_queue`
 
 ```
-grant_from_queue(r, now) -> granted:
-    sweep(r, now) ; prune_queue(r, now)
+# Callers must have swept and pruned already (grant_from_queue does both).
+grant_pass(r, now) -> granted:
     if writer_held(r): return 0
-    h = queue head ; if h is nil: return 0
-    fairness = req[h].fairness
+    (rid, rseq) = queue_head(rqueue) ; (wid, wseq) = queue_head(wqueue)
+    if rid is nil and wid is nil: return 0
+    head = (wid if rid is nil or (wid and wseq < rseq) else rid)
+    fairness = req[head].fairness
     if reader_count(r) > 0:
         if fairness == "read_preferring": return grant_readers_anywhere(r, now)
         return grant_contiguous_readers(r, now)
     if fairness == "read_preferring":
         g = grant_readers_anywhere(r, now) ; if g > 0: return g
-        if req[h].mode == "write": grant_writer(h, now); return 1
+        if wid: grant_writer(wid, now); return 1
         return 0
-    if req[h].mode == "write": grant_writer(h, now); return 1
+    if head == wid: grant_writer(wid, now); return 1
     return grant_contiguous_readers(r, now)
+
+grant_from_queue(r, now) -> granted:
+    sweep(r, now) ; prune_queue(r, now) ; return grant_pass(r, now)
 ```
 
 ### A.3 `acquire`
@@ -882,24 +974,30 @@ grant_from_queue(r, now) -> granted:
 ```
 acquire(r, mode, lease_ms, wait_ms, request_id, owner_id, fairness, max_reader_batch,
         notify_key_ttl_ms, request_key_ttl_grace_ms):
-    now = redis.TIME()
+    # validate BEFORE any write: unknown mode/fairness, blank request_id, or a
+    # non-numeric limit is an error reply — nothing is enqueued, nothing half-happens
     lease_ms = clamp(lease_ms, 1, MAX_LEASE_MS) ; wait_ms = clamp(wait_ms, 0, MAX_WAIT_MS)
     max_reader_batch = clamp(max_reader_batch, 1, MAX_READER_BATCH)
-    sweep(r, now)
-    queued_writers = prune_queue(r, now)
+    now = redis.TIME()
+    sweep(r, now) ; prune_queue(r, now)
+    queued_writers = ZCARD wqueue ; queue_len = queued_writers + ZCARD rqueue
     grantable =
         (mode == "read" and not writer_held(r) and
             (fairness == "read_preferring"
-             or (fairness == "fifo" and queue is empty)
+             or (fairness == "fifo" and queue_len == 0)
              or queued_writers == 0))                      # write_preferring
-     or (mode == "write" and not writer_held(r) and reader_count(r) == 0 and queue is empty)
+     or (mode == "write" and not writer_held(r) and reader_count(r) == 0 and queue_len == 0)
 
     if grantable:
         fencing = INCR fence ; token = new_token(owner_id, request_id, fencing)
         expire_at = now + lease_ms
         if mode == "write": HSET writer {token, expire_at_ms: expire_at}; PEXPIRE writer lease_ms
         else:               ZADD readers expire_at token
+        grant_pass(r, now)               # a new reader can unstrand queued readers
         return ["GRANTED", token, fencing, expire_at, mode]
+
+    if wait_ms == 0:
+        return ["TIMEOUT"]               # try-lock: nothing enqueued, nothing to cancel
 
     # enqueue (no req hash on the immediate path above; only here)
     seq = INCR seq
@@ -907,7 +1005,10 @@ acquire(r, mode, lease_ms, wait_ms, request_id, owner_id, fairness, max_reader_b
         notify_key: "rwlock:{r}:notify:"+request_id, granted_token:"", created_at_ms: now,
         fairness, max_reader_batch}
     PEXPIRE req[request_id] (wait_ms + request_key_ttl_grace_ms)
-    ZADD queue seq request_id
+    ZADD (wqueue if mode == "write" else rqueue) seq request_id
+    ZADD deadlines (now+wait_ms) request_id
+    grant_pass(r, now)                   # may grant earlier stranded waiters — or us
+                                         # (the grant then sits in our mailbox)
     return ["QUEUED", request_id, req.notify_key, now+wait_ms, next_wake(r, now)]
 ```
 
@@ -916,11 +1017,11 @@ acquire(r, mode, lease_ms, wait_ms, request_id, owner_id, fairness, max_reader_b
 ```
 release(token):
     now = redis.TIME() ; sweep(r, now)
-    if EXISTS writer and writer.token == token: DEL writer
-    elif ZSCORE readers token is not nil:        ZREM readers token
-    else: return ["NOT_HELD"]
-    grant_from_queue(r, now)
-    return ["OK"]
+    freed = false
+    if EXISTS writer and writer.token == token: DEL writer ; freed = true
+    elif ZSCORE readers token is not nil:        ZREM readers token ; freed = true
+    prune_queue(r, now) ; grant_pass(r, now)   # UNCONDITIONAL: the sweep alone may
+    return freed ? ["OK"] : ["NOT_HELD"]       # have freed capacity (expired holder)
 ```
 
 ### A.5 `extend`
@@ -943,13 +1044,15 @@ extend(token, lease_ms):
 ```
 cancel_wait(request_id):
     now = redis.TIME()
-    if req[request_id] does not exist: ZREM queue request_id ; return ["GONE"]
+    if req[request_id] does not exist:
+        drop_request(request_id)                 # drop any orphan queue entries
+        grant_from_queue(r, now)
+        return ["GONE"]
     granted = req[request_id].granted_token
     if granted == "":
-        was_head = (queue head == request_id)
-        ZREM queue request_id ; DEL req[request_id]
-        if was_head: grant_from_queue(r, now)
-        return ["CANCELLED"]
+        drop_request(request_id) ; DEL req[request_id]
+        grant_from_queue(r, now)                 # every path: removing a queued writer
+        return ["CANCELLED"]                     # can unblock readers behind it
     # granted at the last instant -> release that holder (writer or reader), hand on
     if EXISTS writer and writer.token == granted: DEL writer
     elif ZSCORE readers granted is not nil:       ZREM readers granted

@@ -1,29 +1,42 @@
--- lib.lua — shared helpers for all redis-rwlock scripts (PROTOCOL_VERSION 1).
+-- lib.lua — shared helpers for all redis-rwlock scripts (PROTOCOL_VERSION 2).
 --
 -- This file is prepended to each script for the EVALSHA path and wrapped into the
 -- Redis FUNCTION library; either way it is the single source of truth.
 --
--- DESIGN: state is DERIVED from source-of-truth structures, never cached.
---   * readers : ZSET  member=reader token, score=expire_at_ms
---   * writer  : HASH  { token, expire_at_ms }  (the single writer; PEXPIRE'd to the
---               lease so a crashed writer fires a native keyspace `expired` event)
---   * queue   : ZSET  member=request_id, score=seq  (FIFO; O(log N) cancel)
---   * req:{id}: HASH  one per waiting request (see SPEC §4.5)            (+ TTL)
---   * notify:{id}: LIST  the waiter's private BLPOP mailbox              (+ TTL)
+-- DESIGN: state is DERIVED from source-of-truth structures, never cached — and the
+-- structures are INDEXED for the questions the scripts ask, so no script ever scans
+-- the whole queue.
+--   * readers   : ZSET  member=reader token, score=expire_at_ms
+--   * writer    : HASH  { token, expire_at_ms }  (the single writer; PEXPIRE'd to the
+--                 lease so a crashed writer fires a native keyspace `expired` event)
+--   * rqueue    : ZSET  member=request_id, score=seq  (queued READ requests, FIFO)
+--   * wqueue    : ZSET  member=request_id, score=seq  (queued WRITE requests, FIFO)
+--   * deadlines : ZSET  member=request_id, score=wait_deadline_ms  (every queued
+--                 request; pruning timed-out waiters is O(expired), not O(queue),
+--                 and `queued_writers` is just ZCARD wqueue after pruning)
+--   * req:{id}  : HASH  one per waiting request (see SPEC §4.5)            (+ TTL)
+--   * notify:{id}: LIST  the waiter's private BLPOP mailbox               (+ TTL)
 --   * seq, fence : STRING counters
--- There is NO denormalized state cache and NO per-holder metadata: a token is
--- self-describing ("owner_id:request_id:fencing"), and mode/reader_count/writer
--- presence are computed O(1) from `readers`/`writer`, so they cannot drift.
+-- Overall FIFO order is the seq order merged across rqueue/wqueue (the head is the
+-- lower head seq of the two). Every path that enqueues writes both the queue entry
+-- and the deadlines entry in the same atomic script, so the index cannot drift.
+--
+-- INVARIANT: every mutating script ends with a grant pass (grant_pass /
+-- grant_from_queue) — any state change that can free capacity or add an eligible
+-- waiter is followed, atomically, by the hand-off decision. This is what makes
+-- "capacity free + eligible waiter parked" an unrepresentable end state.
 --
 -- Conventions:
 --   * KEYS[1] is the per-resource prefix "rwlock:{<resource>}" (carries the cluster
 --     hash tag); every key is derived from it, so a call touches one slot only.
 --   * Time is always read from the Redis server via TIME (never passed by clients).
+--   * ARGV is validated up front, before any write — a malformed call errors out
+--     cleanly instead of enqueueing garbage or dying mid-script with partial effects.
 
 -- Protocol-enforced limits (the brain owns policy, not the client) — SPEC §19.
 local MAX_LEASE_MS = 300000
 local MAX_WAIT_MS = 60000
-local MAX_READER_BATCH = 1000000
+local MAX_READER_BATCH = 10000
 
 local function now_ms()
   local t = redis.call('TIME')                       -- { seconds, microseconds }
@@ -32,11 +45,13 @@ end
 
 local function keys_for(prefix)
   return {
-    readers = prefix .. ':readers',
-    writer  = prefix .. ':writer',
-    queue   = prefix .. ':queue',
-    seq     = prefix .. ':seq',
-    fence   = prefix .. ':fence',
+    readers   = prefix .. ':readers',
+    writer    = prefix .. ':writer',
+    rqueue    = prefix .. ':rqueue',
+    wqueue    = prefix .. ':wqueue',
+    deadlines = prefix .. ':deadlines',
+    seq       = prefix .. ':seq',
+    fence     = prefix .. ':fence',
   }
 end
 
@@ -57,10 +72,7 @@ end
 -- ZCARD readers and EXISTS writer are exact. (The writer key is also PEXPIRE'd, so an
 -- idle crashed writer self-deletes and fires a keyspace event; this is the backstop.)
 local function sweep(k, now)
-  local dead = redis.call('ZRANGEBYSCORE', k.readers, 0, now)
-  if #dead > 0 then
-    redis.call('ZREMRANGEBYSCORE', k.readers, 0, now)
-  end
+  redis.call('ZREMRANGEBYSCORE', k.readers, 0, now)
   if redis.call('EXISTS', k.writer) == 1 then
     local exp = tonumber(redis.call('HGET', k.writer, 'expire_at_ms'))
     if exp == nil or exp <= now then redis.call('DEL', k.writer) end
@@ -77,34 +89,49 @@ local function reader_count(k)
   return redis.call('ZCARD', k.readers)
 end
 
--- Prune the queue of orphaned (req hash gone) and timed-out-but-ungranted requests
--- anywhere in the queue, and RETURN the number of live queued writers — derived from
--- the surviving req hashes, never an incremental counter (which would drift on a
--- crashed queued writer and starve readers under write_preferring).
+-- Remove every trace of a queued request (both mode queues + the deadline index).
+local function drop_request(k, id)
+  redis.call('ZREM', k.rqueue, id)
+  redis.call('ZREM', k.wqueue, id)
+  redis.call('ZREM', k.deadlines, id)
+end
+
+-- Drop timed-out-but-ungranted requests, driven by the deadlines index — cost is
+-- O(expired), never O(queue). (Granted requests leave the index at grant time; a
+-- request whose req hash is gone is dropped here too once its deadline passes, and
+-- is otherwise caught lazily by queue_head the moment it surfaces as a head.)
 local function prune_queue(k, prefix, now)
-  local members = redis.call('ZRANGE', k.queue, 0, -1)
-  local writers = 0
-  for _, id in ipairs(members) do
+  local due = redis.call('ZRANGEBYSCORE', k.deadlines, 0, now)
+  for _, id in ipairs(due) do
     local rk = req_key(prefix, id)
-    local wd = redis.call('HGET', rk, 'wait_deadline_ms')
-    local gt = redis.call('HGET', rk, 'granted_token')
-    if is_blank(wd) then
-      redis.call('ZREM', k.queue, id)                          -- orphan: req hash gone
-    elseif tonumber(wd) <= now and is_blank(gt) then
-      redis.call('ZREM', k.queue, id)
-      redis.call('DEL', rk)                                    -- timed out, not granted
-    elseif redis.call('HGET', rk, 'mode') == 'write' then
-      writers = writers + 1
+    if is_blank(redis.call('HGET', rk, 'granted_token')) then
+      drop_request(k, id)
+      redis.call('DEL', rk)                        -- timed out, not granted (or orphan)
+    else
+      redis.call('ZREM', k.deadlines, id)          -- granted; deadline is moot
     end
   end
-  return writers
+end
+
+-- Head (id, seq) of one mode queue, dropping orphans on sight: an entry whose req
+-- hash has vanished (external deletion / eviction) can never be granted and must not
+-- wedge the queue, so it is removed and the next entry considered.
+local function queue_head(k, prefix, qkey)
+  while true do
+    local h = redis.call('ZRANGE', qkey, 0, 0, 'WITHSCORES')
+    if #h == 0 then return nil, nil end
+    if redis.call('EXISTS', req_key(prefix, h[1])) == 1 then
+      return h[1], tonumber(h[2])
+    end
+    drop_request(k, h[1])
+  end
 end
 
 -- The soonest absolute ms time at which something interesting could happen for a
--- waiter: a reader/writer lease boundary, or the head queued request's deadline.
--- Returned to waiters as their self-wake target (-1 if nothing). Fixes the lost-wakeup
--- where a crashed queued writer at the head left a reader with no boundary.
-local function next_wake(k, prefix, now)
+-- waiter: a reader/writer lease boundary, or the soonest wait deadline anywhere in
+-- the queue (the deadlines index makes "anywhere" as cheap as "head").
+-- Returned to waiters as their self-wake target (-1 if nothing).
+local function next_wake(k, now)
   local best = -1
   local r = redis.call('ZRANGE', k.readers, 0, 0, 'WITHSCORES')
   if #r >= 2 then best = tonumber(r[2]) end
@@ -112,9 +139,9 @@ local function next_wake(k, prefix, now)
     local we = tonumber(redis.call('HGET', k.writer, 'expire_at_ms'))
     if we and (best == -1 or we < best) then best = we end
   end
-  local h = redis.call('ZRANGE', k.queue, 0, 0)
-  if #h > 0 then
-    local wd = tonumber(redis.call('HGET', req_key(prefix, h[1]), 'wait_deadline_ms'))
+  local d = redis.call('ZRANGE', k.deadlines, 0, 0, 'WITHSCORES')
+  if #d >= 2 then
+    local wd = tonumber(d[2])
     if wd and (best == -1 or wd < best) then best = wd end
   end
   return best
@@ -142,8 +169,9 @@ end
 -- (PEXPIRE'd to the lease), records granted_token, pushes the grant, dequeues.
 local function grant_writer(k, prefix, req_id, now, notify_ttl)
   local rk = req_key(prefix, req_id)
-  local owner_id = redis.call('HGET', rk, 'owner_id') or ''
-  local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 0
+  local owner_id = redis.call('HGET', rk, 'owner_id')
+  if is_blank(owner_id) then owner_id = '' end
+  local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 1
   local fencing = redis.call('INCR', k.fence)
   local token = new_token(owner_id, req_id, fencing)
   local expire_at = now + lease_ms
@@ -151,35 +179,36 @@ local function grant_writer(k, prefix, req_id, now, notify_ttl)
   redis.call('PEXPIRE', k.writer, lease_ms)
   redis.call('HSET', rk, 'granted_token', token)
   push_grant(prefix, req_id, token, fencing, expire_at, 'write', notify_ttl, now)
-  redis.call('ZREM', k.queue, req_id)
+  drop_request(k, req_id)
   return token
 end
 
 -- Grant a single queued reader (its req hash exists).
 local function grant_reader(k, prefix, id, now, notify_ttl)
   local rk = req_key(prefix, id)
-  local owner_id = redis.call('HGET', rk, 'owner_id') or ''
-  local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 0
+  local owner_id = redis.call('HGET', rk, 'owner_id')
+  if is_blank(owner_id) then owner_id = '' end
+  local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 1
   local fencing = redis.call('INCR', k.fence)
   local token = new_token(owner_id, id, fencing)
   local expire_at = now + lease_ms
   redis.call('ZADD', k.readers, expire_at, token)
   redis.call('HSET', rk, 'granted_token', token)
   push_grant(prefix, id, token, fencing, expire_at, 'read', notify_ttl, now)
-  redis.call('ZREM', k.queue, id)
+  drop_request(k, id)
 end
 
--- Grant consecutive readers from the head, stopping at the first queued writer and
--- after that reader's max_reader_batch grants (write_preferring / fifo).
+-- Grant queued readers that sit ahead of the first queued writer (all of rqueue if
+-- none), stopping after the current head reader's max_reader_batch grants
+-- (write_preferring / fifo). Cost is proportional to grants made, not queue length.
 local function grant_contiguous_readers(k, prefix, now, notify_ttl)
+  local _, wseq = queue_head(k, prefix, k.wqueue)
   local count = 0
   while true do
-    local head = redis.call('ZRANGE', k.queue, 0, 0)
-    if #head == 0 then break end
-    local id = head[1]
-    local rk = req_key(prefix, id)
-    if redis.call('HGET', rk, 'mode') ~= 'read' then break end
-    local mrb = tonumber(redis.call('HGET', rk, 'max_reader_batch')) or 1000
+    local id, seq = queue_head(k, prefix, k.rqueue)
+    if id == nil then break end
+    if wseq and seq > wseq then break end
+    local mrb = tonumber(redis.call('HGET', req_key(prefix, id), 'max_reader_batch')) or 1000
     if count >= mrb then break end
     grant_reader(k, prefix, id, now, notify_ttl)
     count = count + 1
@@ -187,34 +216,35 @@ local function grant_contiguous_readers(k, prefix, now, notify_ttl)
   return count
 end
 
--- Grant every queued reader in FIFO order, SKIPPING queued writers (read_preferring).
+-- Grant every queued reader in FIFO order regardless of queued writers, up to the
+-- batch cap (read_preferring). Writers live in their own queue, so "skipping" them
+-- costs nothing.
 local function grant_readers_anywhere(k, prefix, now, notify_ttl)
-  local members = redis.call('ZRANGE', k.queue, 0, -1)
   local count = 0
-  for _, id in ipairs(members) do
-    local rk = req_key(prefix, id)
-    if redis.call('HGET', rk, 'mode') == 'read' then
-      local mrb = tonumber(redis.call('HGET', rk, 'max_reader_batch')) or 1000
-      if count >= mrb then break end
-      grant_reader(k, prefix, id, now, notify_ttl)
-      count = count + 1
-    end
+  while true do
+    local id = queue_head(k, prefix, k.rqueue)
+    if id == nil then break end
+    local mrb = tonumber(redis.call('HGET', req_key(prefix, id), 'max_reader_batch')) or 1000
+    if count >= mrb then break end
+    grant_reader(k, prefix, id, now, notify_ttl)
+    count = count + 1
   end
   return count
 end
 
 -- The heart of the system: decide who, if anyone, is woken next. Governing policy is
--- the head request's `fairness` (expected uniform per resource).
-local function grant_from_queue(k, prefix, now, notify_ttl)
-  sweep(k, now)
-  prune_queue(k, prefix, now)
+-- the head request's `fairness` (expected uniform per resource). Callers must have
+-- swept and pruned already (grant_from_queue below does both).
+local function grant_pass(k, prefix, now, notify_ttl)
   if writer_held(k) then return 0 end
 
-  local head = redis.call('ZRANGE', k.queue, 0, 0)
-  if #head == 0 then return 0 end
-  local head_id = head[1]
-  local head_rk = req_key(prefix, head_id)
-  local fairness = redis.call('HGET', head_rk, 'fairness') or 'write_preferring'
+  local rid, rseq = queue_head(k, prefix, k.rqueue)
+  local wid, wseq = queue_head(k, prefix, k.wqueue)
+  if rid == nil and wid == nil then return 0 end
+  local head_id = rid
+  if wid and (rid == nil or wseq < rseq) then head_id = wid end
+  local fairness = redis.call('HGET', req_key(prefix, head_id), 'fairness')
+  if is_blank(fairness) then fairness = 'write_preferring' end
 
   if reader_count(k) > 0 then
     if fairness == 'read_preferring' then
@@ -226,14 +256,18 @@ local function grant_from_queue(k, prefix, now, notify_ttl)
   if fairness == 'read_preferring' then
     local g = grant_readers_anywhere(k, prefix, now, notify_ttl)
     if g > 0 then return g end
-    if redis.call('HGET', head_rk, 'mode') == 'write' then
-      grant_writer(k, prefix, head_id, now, notify_ttl); return 1
-    end
+    if wid then grant_writer(k, prefix, wid, now, notify_ttl); return 1 end
     return 0
   end
 
-  if redis.call('HGET', head_rk, 'mode') == 'write' then
-    grant_writer(k, prefix, head_id, now, notify_ttl); return 1
+  if wid and head_id == wid then
+    grant_writer(k, prefix, wid, now, notify_ttl); return 1
   end
   return grant_contiguous_readers(k, prefix, now, notify_ttl)
+end
+
+local function grant_from_queue(k, prefix, now, notify_ttl)
+  sweep(k, now)
+  prune_queue(k, prefix, now)
+  return grant_pass(k, prefix, now, notify_ttl)
 end

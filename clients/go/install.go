@@ -13,7 +13,7 @@ import (
 
 const (
 	moduleKey   = "rwlock:__module__"
-	implVersion = "0.1.0"
+	implVersion = "0.3.0"
 )
 
 // moduleSHA is the SHA-1 of the canonical FUNCTION library — same protocol bytes ⇒

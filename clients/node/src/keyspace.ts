@@ -1,7 +1,7 @@
 // Optional, auto-detected keyspace-expiry subscriber (SPEC §10.3). When the user's
 // Redis has `notify-keyspace-events` including expired keyevents, we run one extra
 // connection subscribed to `__keyevent@*__:expired`. A crashed writer's `writer` key
-// is PEXPIRE'd to its lease, so its native expiry fires an event; on any rwlock:{r}:*
+// is PEXPIRE'd to its lease, so its native expiry fires an event; on a rwlock writer
 // key expiry we run expire_and_grant(r) — promptly reclaiming/granting out-of-band,
 // without a per-waiter self-wake roundtrip. (Readers live in a ZSET with no native
 // TTL and are recovered by self-wake instead.)
@@ -16,9 +16,14 @@ export interface SubscriberConn {
   destroy?(): void;
 }
 
-// Matches any rwlock key and captures the resource between the hash-tag braces:
-// e.g. "rwlock:{order:123}:writer" -> "order:123".
-const RESOURCE_RE = /^rwlock:\{(.+)\}:/;
+// Matches ONLY the writer key, capturing the resource between the hash-tag braces:
+// e.g. "rwlock:{order:123}:writer" -> "order:123". The writer key is the only key
+// whose expiry means holder capacity was freed; req:/notify: keys expire routinely
+// (~a minute after every contended acquire) and reacting to those would schedule a
+// pointless expire_and_grant per acquisition in every subscribed client process.
+// (Expired READERS live in a ZSET with no per-member TTL, fire no event, and are
+// recovered by the self-wake path instead.)
+const RESOURCE_RE = /^rwlock:\{(.+)\}:writer$/;
 
 export function parseResource(key: string): string | undefined {
   const m = RESOURCE_RE.exec(key);
@@ -61,7 +66,7 @@ export class KeyspaceSubscriber {
     this.conn = conn;
   }
 
-  /** A key expired: if it's one of ours, nudge that resource (deduped while in flight). */
+  /** A key expired: if it's a rwlock writer key, nudge that resource (deduped while in flight). */
   private handle(key: string): void {
     const resource = parseResource(key);
     if (resource === undefined || this.inFlight.has(resource)) return;

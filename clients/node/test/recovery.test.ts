@@ -115,13 +115,13 @@ describe("M4 keyspace subscriber (events DISABLED)", () => {
     const rw = await mk();
     const admin = await harness.newClient();
     const p = "rwlock:{phantom}";
-    // Simulate the post-crash state: a queued writer whose req hash has TTL-expired,
-    // leaving an orphan queue entry. (queued_writers is derived from live req hashes,
-    // so there is no separate counter to inflate — the orphan itself is the hazard.)
-    await admin.zAdd(`${p}:queue`, { score: 1, value: "ghost-writer-req" });
+    // Simulate the worst post-crash state: an orphan wqueue entry with NO req hash and
+    // NO deadlines entry (as if both were lost out-of-band). queued_writers = ZCARD
+    // wqueue sees a phantom writer, so the reader queues — but the grant pass's
+    // queue_head guard drops the orphan on sight and grants the reader in the same
+    // atomic acquire call (delivered via its mailbox).
+    await admin.zAdd(`${p}:wqueue`, { score: 1, value: "ghost-writer-req" });
 
-    // prune_queue must drop the orphan and derive queued_writers=0, so the reader is
-    // granted immediately instead of being wedged behind a phantom writer.
     const h = await rw.acquireRead("phantom", { ownerId: "r1", leaseMs: 30_000, waitMs: 1000 });
     expect(h.mode).toBe("read");
     expect((await rw.inspect("phantom")).queuedWriters).toBe(0);

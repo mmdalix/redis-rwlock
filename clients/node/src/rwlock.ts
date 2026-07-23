@@ -20,6 +20,10 @@ import {
 const EPSILON_MS = 50; // wake just past a holder's lease boundary
 const FLOOR_MS = 50; // never block for less than this (avoids tight loops / a 0 = infinite BLPOP)
 const SIGNAL_POLL_MS = 250; // when a cancel signal is supplied, re-check at least this often
+// Staleness cap: a boundary learned at enqueue goes stale when other waiters are
+// granted after us (their new leases aren't pushed to us), so never sleep unbounded
+// on one — re-derive it at least this often (SPEC §8.2).
+const MAX_BLOCK_MS = 5_000;
 
 // Accept any node-redis client; users' clients differ in module/script generics.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -343,6 +347,11 @@ export class RwLock {
       );
     }
 
+    // TIMEOUT -> try-lock fast path (waitMs 0, not grantable): nothing was enqueued.
+    if (String(res[0]) === "TIMEOUT") {
+      throw new WaitTimeoutError(`acquire timed out for ${resource}`);
+    }
+
     // QUEUED -> block on the private mailbox.
     const notifyKey = String(res[2]);
     const waitDeadlineMs = Number(res[3]);
@@ -392,19 +401,19 @@ export class RwLock {
         return this.finishTimeout(resource, prefix, requestId, notifyKey, o);
       }
 
-      // Block until the soonest interesting event (a holder lease boundary or the head
-      // request's deadline — to catch a crash) or our own deadline, re-checking a cancel
-      // signal at least every SIGNAL_POLL_MS.
-      // Wake at the next interesting boundary (a holder lease or the head request's
-      // deadline) or our own deadline. If a boundary exists but has already passed,
-      // wake almost immediately (FLOOR_MS) to run maintenance — NOT the full wait.
-      let blockMs: number;
+      // Intended wake target: the soonest of our own deadline, the next interesting
+      // boundary (a holder lease or a queued waiter's deadline — to catch a crash),
+      // and the staleness cap. If a boundary exists but has already passed, wake
+      // almost immediately (FLOOR_MS) to run maintenance — NOT the full wait.
+      let targetMs = remaining;
       if (nextWakeMs > 0) {
-        blockMs = Math.min(remaining, Math.max(FLOOR_MS, nextWakeMs - this.serverNow() + EPSILON_MS));
-      } else {
-        blockMs = remaining; // no boundary -> block until our own deadline
+        targetMs = Math.min(targetMs, Math.max(FLOOR_MS, nextWakeMs - this.serverNow() + EPSILON_MS));
       }
-      blockMs = Math.max(FLOOR_MS, blockMs);
+      targetMs = Math.max(FLOOR_MS, Math.min(targetMs, MAX_BLOCK_MS));
+      const targetAt = this.serverNow() + targetMs;
+
+      // A cancel signal is re-checked at least every SIGNAL_POLL_MS while blocked.
+      let blockMs = targetMs;
       if (o.signal) blockMs = Math.min(blockMs, SIGNAL_POLL_MS);
 
       const pool = this.blockingPool;
@@ -423,8 +432,12 @@ export class RwLock {
         return this.handleFromPayload(resource, String(popped.element), o);
       }
 
-      // Woke with no grant -> a holder may have crashed. Run maintenance once (which may
-      // push a grant into our mailbox), and refresh the self-wake boundary from its return.
+      // Only run maintenance when the intended wake target was actually reached — a
+      // holder may have crashed there, and expire_and_grant may push a grant into our
+      // mailbox and refreshes the boundary. An early wake from a signal-poll slice
+      // just re-blocks: running maintenance every SIGNAL_POLL_MS per waiter would be
+      // exactly the polling this design exists to avoid.
+      if (this.serverNow() < targetAt) continue;
       try {
         const r2 = (await this.del.run("expireAndGrant", [prefix], [
           String(this.cfg.notifyKeyTtlMs),

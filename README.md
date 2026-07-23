@@ -94,6 +94,11 @@ not a quirk of this project. The fix is a **fencing token** — and unlike plain
 money) enforce that token at your storage layer (reject any write with a `≤` token).
 Full treatment in [`SPEC.md`](./SPEC.md) §2 and §12.
 
+One operational requirement: run the Redis that holds lock keys with
+`maxmemory-policy noeviction` — under `allkeys-*` eviction Redis can evict lock state
+(breaking mutual exclusion) or the fencing counter (silently resetting it). This is
+inherent to every Redis-based lock; see SPEC §19.1.
+
 ## Repository layout
 
 ```

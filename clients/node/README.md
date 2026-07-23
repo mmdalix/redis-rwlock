@@ -149,7 +149,7 @@ rw.close(): Promise<void>
 | Option | Default | Notes |
 |---|---|---|
 | `leaseMs` | 30000 (max 300000) | how long you may hold it |
-| `waitMs` | 10000 (max 60000) | how long to block waiting |
+| `waitMs` | 10000 (max 60000) | how long to block waiting; `0` = try-lock (immediate grant or `WaitTimeoutError`, nothing queued, single round-trip) |
 | `fairness` | `write_preferring` | `write_preferring` \| `fifo` \| `read_preferring` |
 | `watchdog` | `false` | auto-extend at ~lease/3 while held |
 | `ownerId` | `<hostname>#<pid>` | "who" holds it, for `inspect`/logs (optional) |
