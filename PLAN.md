@@ -19,7 +19,12 @@ shared conformance harness — and grow it milestone by milestone.
 > is O(expired), never O(queue)); an every-mutating-script-ends-with-a-grant-pass
 > invariant (no stranded-but-eligible waiters); `TIMEOUT` try-lock fast path; ARGV
 > validation before any write. SPEC.md and Appendix A describe it exactly; migration
-> notes in `COMPATIBILITY.md`. We deliberately
+> notes in `COMPATIBILITY.md`.
+>
+> **`PROTOCOL_VERSION 3` (v0.4.0).** `seq` and `fence` stop being kept forever: each
+> takes `max(previous + 1, server ms)` and expires an hour after the clock passes it
+> (SPEC §4.7), so per-entity resource names no longer accrete two keys each while
+> fencing and queue order stay strictly increasing. We deliberately
 do **not** scaffold the full polyglot tree, the `sync-lua`/`check-sync` tooling, or
 the CI interop matrix until a second language actually exists (milestone M7); until
 then they are empty cost.
@@ -30,7 +35,7 @@ then they are empty cost.
 SPEC.md                              # source of truth (the spec)
 PLAN.md                              # this file
 protocol/
-  VERSION                            # PROTOCOL_VERSION = 2
+  VERSION                            # PROTOCOL_VERSION = 3
   lua/                               # the ONLY hand-edited Lua
     lib.lua                          # shared helpers + grant_from_queue
     acquire.lua release.lua extend.lua cancel_wait.lua expire_and_grant.lua

@@ -1,4 +1,4 @@
--- lib.lua — shared helpers for all redis-rwlock scripts (PROTOCOL_VERSION 2).
+-- lib.lua — shared helpers for all redis-rwlock scripts (PROTOCOL_VERSION 3).
 --
 -- This file is prepended to each script for the EVALSHA path and wrapped into the
 -- Redis FUNCTION library; either way it is the single source of truth.
@@ -16,7 +16,8 @@
 --                 and `queued_writers` is just ZCARD wqueue after pruning)
 --   * req:{id}  : HASH  one per waiting request (see SPEC §4.5)            (+ TTL)
 --   * notify:{id}: LIST  the waiter's private BLPOP mailbox               (+ TTL)
---   * seq, fence : STRING counters
+--   * seq, fence : STRING counters, never below server ms and expiring once idle
+--                  (next_counter below) — an idle resource leaves no keys behind
 -- Overall FIFO order is the seq order merged across rqueue/wqueue (the head is the
 -- lower head seq of the two). Every path that enqueues writes both the queue entry
 -- and the deadlines entry in the same atomic script, so the index cannot drift.
@@ -38,6 +39,11 @@ local MAX_LEASE_MS = 300000
 local MAX_WAIT_MS = 60000
 local MAX_READER_BATCH = 10000
 
+-- How long a resource's seq/fence counters outlive its last use once the server clock
+-- has passed their value (SPEC §4.7). Guards only against the clock stepping back
+-- while a resource is idle; ordering never depends on the key itself surviving.
+local COUNTER_IDLE_TTL_MS = 3600000
+
 local function now_ms()
   local t = redis.call('TIME')                       -- { seconds, microseconds }
   return tonumber(t[1]) * 1000 + math.floor(tonumber(t[2]) / 1000)
@@ -53,6 +59,23 @@ local function keys_for(prefix)
     seq       = prefix .. ':seq',
     fence     = prefix .. ':fence',
   }
+end
+
+-- Next value of a per-resource counter (fence, seq): max(previous + 1, now). While the
+-- key lives it counts on from its last value, so a clock that steps back cannot
+-- reorder it; it expires COUNTER_IDLE_TTL_MS after the clock has passed its value, and
+-- from then on the clock alone is above every value it ever issued. Strictly
+-- increasing forever, yet a resource that goes idle leaves no counter keys behind
+-- (SPEC §4.7). Values are epoch ms (13 digits), exact in Lua numbers and in the
+-- %.14g formatting Lua uses for tokens and cjson payloads.
+local function next_counter(key, now)
+  local v = redis.call('INCR', key)
+  if v < now then
+    v = now
+    redis.call('SET', key, v)
+  end
+  redis.call('PEXPIRE', key, v - now + COUNTER_IDLE_TTL_MS)
+  return v
 end
 
 local function req_key(prefix, id)    return prefix .. ':req:' .. id end
@@ -172,7 +195,7 @@ local function grant_writer(k, prefix, req_id, now, notify_ttl)
   local owner_id = redis.call('HGET', rk, 'owner_id')
   if is_blank(owner_id) then owner_id = '' end
   local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 1
-  local fencing = redis.call('INCR', k.fence)
+  local fencing = next_counter(k.fence, now)
   local token = new_token(owner_id, req_id, fencing)
   local expire_at = now + lease_ms
   redis.call('HSET', k.writer, 'token', token, 'expire_at_ms', expire_at)
@@ -189,7 +212,7 @@ local function grant_reader(k, prefix, id, now, notify_ttl)
   local owner_id = redis.call('HGET', rk, 'owner_id')
   if is_blank(owner_id) then owner_id = '' end
   local lease_ms = tonumber(redis.call('HGET', rk, 'lease_ms')) or 1
-  local fencing = redis.call('INCR', k.fence)
+  local fencing = next_counter(k.fence, now)
   local token = new_token(owner_id, id, fencing)
   local expire_at = now + lease_ms
   redis.call('ZADD', k.readers, expire_at, token)
