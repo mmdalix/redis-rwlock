@@ -2,13 +2,14 @@ import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
 import { SCRIPTS } from "../src/lua.generated.js";
 import { startRedis, type RedisHarness } from "./redis-harness.js";
 
-// Protocol-2 regression tests at the script level (no client wait loop in between),
-// pinning the v0.3.0 review fixes:
+// Script-level regression tests (no client wait loop in between). The protocol-2
+// blocks pin the v0.3.0 review fixes:
 //   * every mutating script ends with a grant pass — acquire hands off to stranded
 //     eligible waiters, release hands off even on NOT_HELD;
 //   * wait_ms=0 try-lock returns TIMEOUT without enqueueing;
 //   * malformed ARGV is rejected before any write.
-// Assertions read the waiters' mailboxes directly, so they are exact and race-free.
+// The protocol-3 block pins expiring counters (SPEC §4.7). Assertions read the
+// waiters' mailboxes and keys directly, so they are exact and race-free.
 
 let harness: RedisHarness;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -128,5 +129,66 @@ describe("protocol 2 — ARGV validation before any write", () => {
       run("acquire", ["read", "NaNms", "5000", "x3", "owner", "fifo", "1000", "60000", "60000"]),
     ).rejects.toThrow(/must be numbers/);
     await expect(run("release", ["sometoken", "notanumber"])).rejects.toThrow(/must be a number/);
+  });
+});
+
+// Protocol 3: fence and seq are max(previous + 1, server ms) and expire once the
+// clock has passed their value by the idle TTL — strictly increasing forever, yet a
+// resource that goes idle leaves no counter keys behind (SPEC §4.7).
+describe("protocol 3 — counters never go back, yet expire once idle", () => {
+  const COUNTER_IDLE_TTL_MS = 3_600_000;
+
+  async function serverMs(): Promise<number> {
+    const [s, us] = (await admin.sendCommand(["TIME"])) as [string, string];
+    return Number(s) * 1000 + Math.floor(Number(us) / 1000);
+  }
+
+  async function expiresAt(key: string): Promise<number> {
+    return Number(await admin.sendCommand(["PEXPIRETIME", key]));
+  }
+
+  it("issues fencing at or above server time, keeping the key until the clock passes it", async () => {
+    const before = await serverMs();
+    const [status, token, fencing] = await run("acquire", acquireArgs("write", 30_000, 0, "w1"));
+    expect(String(status)).toBe("GRANTED");
+    expect(Number(fencing)).toBeGreaterThanOrEqual(before);
+    // Exact in the token: Lua prints numbers with %.14g, and the value has 13 digits.
+    expect(String(token)).toBe(`owner:w1:${fencing}`);
+    expect(await expiresAt(`${P}:fence`)).toBeGreaterThanOrEqual(Number(fencing) + COUNTER_IDLE_TTL_MS);
+  });
+
+  it("counts past the clock within one grant pass and keeps the key until the clock catches up", async () => {
+    const [, w0] = await run("acquire", acquireArgs("write", 30_000, 0, "w0"));
+    const ids = ["r1", "r2", "r3", "r4", "r5"];
+    for (const id of ids) await run("acquire", acquireArgs("read", 30_000, 60_000, id));
+    await run("release", [String(w0), "60000"]); // one script grants all five, same `now`
+
+    const fencings: number[] = [];
+    for (const id of ids) {
+      const [payload] = await mailbox(id);
+      const grant = JSON.parse(String(payload)) as { fencing: number; token: string };
+      expect(grant.token).toBe(`owner:${id}:${grant.fencing}`); // exact in the cjson payload too
+      fencings.push(grant.fencing);
+    }
+    for (let i = 1; i < fencings.length; i++) expect(fencings[i]).toBeGreaterThan(fencings[i - 1]!);
+    expect(await expiresAt(`${P}:fence`)).toBeGreaterThanOrEqual(fencings.at(-1)! + COUNTER_IDLE_TTL_MS);
+  });
+
+  it("moves a persistent pre-protocol-3 counter onto the clock and gives it a TTL", async () => {
+    await admin.set(`${P}:fence`, "7");
+    const before = await serverMs();
+    const [, , fencing] = await run("acquire", acquireArgs("write", 30_000, 0, "w1"));
+    expect(Number(fencing)).toBeGreaterThanOrEqual(before);
+    expect(Number(await admin.pTTL(`${P}:fence`))).toBeGreaterThan(0);
+  });
+
+  it("gives the queue-order counter the same lifetime and keeps FIFO order", async () => {
+    await run("acquire", acquireArgs("write", 30_000, 0, "w0"));
+    await run("acquire", acquireArgs("write", 30_000, 60_000, "q1"));
+    await run("acquire", acquireArgs("write", 30_000, 60_000, "q2"));
+    const s1 = Number(await admin.zScore(`${P}:wqueue`, "q1"));
+    const s2 = Number(await admin.zScore(`${P}:wqueue`, "q2"));
+    expect(s2).toBeGreaterThan(s1);
+    expect(await expiresAt(`${P}:seq`)).toBeGreaterThanOrEqual(s2 + COUNTER_IDLE_TTL_MS);
   });
 });

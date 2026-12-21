@@ -70,7 +70,7 @@ else
 end
 
 if grantable then
-  local fencing = redis.call('INCR', k.fence)
+  local fencing = next_counter(k.fence, now)
   local token = new_token(owner_id, request_id, fencing)
   local expire_at = now + lease_ms
   if mode == 'write' then
@@ -88,7 +88,7 @@ if wait_ms <= 0 then
 end
 
 -- enqueue
-local seq = redis.call('INCR', k.seq)
+local seq = next_counter(k.seq, now)
 local rk = req_key(prefix, request_id)
 local wait_deadline = now + wait_ms
 redis.call('HSET', rk,

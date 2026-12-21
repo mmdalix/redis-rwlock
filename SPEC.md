@@ -1,7 +1,7 @@
 # Distributed Read/Write Lock over Redis — Implementation Specification
 
 **Status:** Ready for implementation
-**Version:** Spec v2.0 · targets wire/protocol `PROTOCOL_VERSION = 2`
+**Version:** Spec v3.0 · targets wire/protocol `PROTOCOL_VERSION = 3`
 **Audience:** Engineers (or coding agents) building the library in Node.js, Python, Go, Java, etc.
 **Deliverable being specified:** a *client library*, published to npm / PyPI / Go modules / Maven, that talks to a Redis the **user already runs**. No server, daemon, or sidecar that we operate. It must work the moment a user installs it and points it at their Redis.
 
@@ -145,8 +145,8 @@ rwlock:{r}:wqueue         ZSET    member = request_id, score = seq              
 rwlock:{r}:deadlines      ZSET    member = request_id, score = wait_deadline_ms (every queued request)
 rwlock:{r}:req:{id}       HASH    one per waiting request (see 4.5)             (+ TTL)
 rwlock:{r}:notify:{id}    LIST    waiter's private BLPOP mailbox                (+ TTL)
-rwlock:{r}:seq            STRING  INCR -> monotonic queue order
-rwlock:{r}:fence          STRING  INCR -> monotonic fencing token
+rwlock:{r}:seq            STRING  next_counter -> monotonic queue order     (+ idle TTL, 4.7)
+rwlock:{r}:fence          STRING  next_counter -> monotonic fencing token   (+ idle TTL, 4.7)
 ```
 
 The queue is **indexed for the questions the scripts ask**: FIFO order is the seq
@@ -190,7 +190,7 @@ The key is `PEXPIRE`'d to the lease, so a crashed writer's key **self-expires na
 
 ### 4.4 `rwlock:{r}:rqueue` / `rwlock:{r}:wqueue` / `rwlock:{r}:deadlines` — the wait queue
 
-`member = request_id`, `score = seq` (from `INCR rwlock:{r}:seq`), split by mode: read
+`member = request_id`, `score = seq` (from the `seq` counter, 4.7), split by mode: read
 requests in `rqueue`, write requests in `wqueue`. FIFO order = ascending seq merged
 across both. The split is what makes grant decisions cheap: `queued_writers` is a
 `ZCARD`, "readers ahead of the first queued writer" is a seq comparison, and
@@ -222,6 +222,30 @@ max_reader_batch = integer
 
 The waiter blocks here: `BLPOP rwlock:{r}:notify:{id} <seconds>`. On grant the script does `LPUSH notify_key <grant_payload>` then `PEXPIRE notify_key max(notify_key_ttl_ms, lease_ms)` — so a granted-but-undrained mailbox never expires before the holder it created (a brief reconnect cannot lose the grant). Grant payload format in Appendix B.
 
+### 4.7 `rwlock:{r}:seq` / `rwlock:{r}:fence` — counters that expire once idle
+
+Both counters take their next value from one routine, `next_counter` (Appendix A):
+
+```
+v = max(previous + 1, now_ms)          # INCR, then lift to the server clock if behind
+PEXPIRE key (v - now_ms) + COUNTER_IDLE_TTL_MS     # COUNTER_IDLE_TTL_MS = 3600000
+```
+
+- **Strictly increasing, forever.** While the key lives, the value counts on from the
+  last one, so a server clock that steps back cannot reorder it. The key expires only
+  `COUNTER_IDLE_TTL_MS` after the clock has passed its value; from then on `now_ms`
+  alone is above every value the counter ever issued. So a fencing token or queue seq
+  is always greater than every earlier one for the resource — with or without the key.
+- **No key outlives its use.** Every other key of a resource is already deleted or
+  expires when the resource goes idle; with the counters expiring too, a workload that
+  locks many short-lived resource names (per-entity, per-request) leaves nothing behind.
+- **Exact everywhere.** Values are epoch milliseconds (13 digits), exact as Lua
+  numbers and in the `%.14g` formatting Lua applies when a number is concatenated into
+  a token or encoded by `cjson` into a grant payload. A port must keep them integers.
+- The idle TTL guards only against the clock stepping back while a resource is idle
+  (the same server clock leases already depend on, Section 5); correctness never
+  depends on the key itself surviving.
+
 ---
 
 ## 5. Time, IDs, and tokens
@@ -230,7 +254,7 @@ The waiter blocks here: `BLPOP rwlock:{r}:notify:{id} <seconds>`. On grant the s
 - **`request_id`**: unique per acquire attempt. Recommended: a sortable unique id (UUIDv7 / ULID). MUST NOT contain `:`, `{`, or `}` (it is embedded in the token and used as a key suffix). Any format satisfying uniqueness + this charset interoperates.
 - **`token`**: unique per *granted* hold. The canonical grammar is **`"<owner_id>:<request_id>:<fencing>"`** — minted by the shared scripts (a port must never mint tokens itself). `owner_id` MUST NOT contain `:`. The token is required to release or extend; release/extend MUST verify the token, so a caller can never release another holder's lock. Treat the token as opaque; the grammar is fixed only so all ports mint identical, collision-free tokens (`request_id` guarantees per-attempt uniqueness, `fencing` per-grant).
 - **`owner_id`**: a caller-chosen identity for "who" holds it (process id, worker id, logical actor); MUST NOT contain `:`. It is for observability/reentrancy, **not** for mutual-exclusion safety (the token's `request_id` + `fencing` already make it unique). Optional: clients SHOULD auto-default it to a process identity (e.g. `<hostname>#<pid>`) when omitted; `require_owner_id` (force an explicit one) defaults to **false**.
-- **`fencing`**: monotonic integer from `INCR rwlock:{r}:fence`, returned on every grant (Section 12).
+- **`fencing`**: monotonic integer from the `fence` counter (Section 4.7) — never below the server time in ms — returned on every grant (Section 12).
 
 ---
 
@@ -550,7 +574,7 @@ A `fairness` setting, enforced entirely inside the scripts. It is persisted on e
 
 ## 12. Fencing tokens — the real correctness boundary
 
-Every successful acquire returns `fencing` = a monotonically increasing integer from `INCR rwlock:{r}:fence`, unique and ordered per resource.
+Every successful acquire returns `fencing` = a strictly increasing integer from the `fence` counter (Section 4.7), unique and ordered per resource, and never below the Redis server time in ms.
 
 **How users enforce it (document and provide a helper):** the protected storage/service records the highest fencing token it has accepted for a resource and **rejects any mutation carrying a token ≤ that high-water mark**:
 
@@ -761,15 +785,14 @@ All limits are enforced **server-side, in the Lua** (the brain clamps `lease_ms`
 - **Eviction policy.** The lock's keyspace MUST NOT be subject to eviction: run the
   Redis holding rwlock keys with `maxmemory-policy noeviction` (or give the locks a
   dedicated logical DB / instance). Under `allkeys-*` eviction Redis may evict the
-  `writer` key or `readers` ZSET (→ double grants), the `fence` counter (→ fencing
-  monotonicity silently resets — the correctness backstop breaks), or the `seq`
-  counter (→ queue-jumping). This caveat is inherent to every Redis-based lock; state
+  `writer` key or `readers` ZSET (→ double grants), the `fence` counter (→ a token
+  issued while the counter ran ahead of the clock can repeat — the correctness
+  backstop breaks), or the `seq` counter (→ queue-jumping). This caveat is inherent to every Redis-based lock; state
   it, don't bury it.
-- **Key persistence.** `fence` and `seq` are deliberately persistent — `fence` MUST
-  survive as long as fencing decisions reference it. A workload that locks many
-  *ephemeral* resource names (e.g. per-request IDs) therefore accretes two small keys
-  per name; prefer stable resource names, or plan an application-level cleanup for
-  namespaces you know are retired.
+- **Key lifetime.** No key outlives its use: `fence` and `seq` expire an hour after
+  a resource goes idle without fencing or queue order ever going back (Section 4.7),
+  so locking many *ephemeral* resource names (per-entity, per-request) needs no
+  cleanup. (Protocol ≤ 2 kept both counters forever; see `COMPATIBILITY.md`.)
 
 ---
 
@@ -910,15 +933,23 @@ push_grant(req_id, token, fencing, expire_at, mode, now):
 
 new_token(owner_id, req_id, fencing) -> owner_id ":" req_id ":" fencing
 
+# Next value of the seq or fence counter (Section 4.7): strictly increasing forever,
+# yet the key expires once the clock has passed its value by COUNTER_IDLE_TTL_MS.
+next_counter(key, now) -> integer:
+    v = INCR key
+    if v < now: v = now ; SET key v
+    PEXPIRE key (v - now + COUNTER_IDLE_TTL_MS)
+    return v
+
 grant_writer(req_id, now):
-    fencing = INCR fence ; token = new_token(req[req_id].owner_id, req_id, fencing)
+    fencing = next_counter(fence, now) ; token = new_token(req[req_id].owner_id, req_id, fencing)
     expire_at = now + req[req_id].lease_ms
     HSET writer {token, expire_at_ms: expire_at} ; PEXPIRE writer req[req_id].lease_ms
     HSET req[req_id].granted_token = token
     push_grant(req_id, token, fencing, expire_at, "write", now) ; drop_request(req_id)
 
 grant_reader(id, now):
-    fencing = INCR fence ; token = new_token(req[id].owner_id, id, fencing)
+    fencing = next_counter(fence, now) ; token = new_token(req[id].owner_id, id, fencing)
     expire_at = now + req[id].lease_ms
     ZADD readers expire_at token
     HSET req[id].granted_token = token
@@ -989,7 +1020,7 @@ acquire(r, mode, lease_ms, wait_ms, request_id, owner_id, fairness, max_reader_b
      or (mode == "write" and not writer_held(r) and reader_count(r) == 0 and queue_len == 0)
 
     if grantable:
-        fencing = INCR fence ; token = new_token(owner_id, request_id, fencing)
+        fencing = next_counter(fence, now) ; token = new_token(owner_id, request_id, fencing)
         expire_at = now + lease_ms
         if mode == "write": HSET writer {token, expire_at_ms: expire_at}; PEXPIRE writer lease_ms
         else:               ZADD readers expire_at token
@@ -1000,7 +1031,7 @@ acquire(r, mode, lease_ms, wait_ms, request_id, owner_id, fairness, max_reader_b
         return ["TIMEOUT"]               # try-lock: nothing enqueued, nothing to cancel
 
     # enqueue (no req hash on the immediate path above; only here)
-    seq = INCR seq
+    seq = next_counter(seq, now)
     HSET req[request_id] = {mode, owner_id, lease_ms, wait_deadline_ms: now+wait_ms,
         notify_key: "rwlock:{r}:notify:"+request_id, granted_token:"", created_at_ms: now,
         fairness, max_reader_batch}

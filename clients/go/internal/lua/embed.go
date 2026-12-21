@@ -14,7 +14,7 @@ import (
 )
 
 // ProtocolVersion mirrors protocol/VERSION; tools/sync-lua keeps them in lockstep.
-const ProtocolVersion = 2
+const ProtocolVersion = 3
 
 //go:embed *.lua
 var files embed.FS
